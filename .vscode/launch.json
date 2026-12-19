@@ -2,13 +2,62 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Python: main.py",
+            "name": "KeyToCart process",
             "type": "debugpy",
             "request": "launch",
             "program": "${workspaceFolder}/main.py",
             "console": "integratedTerminal",
             "justMyCode": false,
-            "python": "${workspaceFolder}/.venv/scripts/python"
+            "python": "${workspaceFolder}/.venv/scripts/python",
+            "args": [
+                "process"
+            ]
+        },
+        {
+            "name": "KeyToCart download missing",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "python": "${workspaceFolder}/.venv/scripts/python",
+            "args": [
+                "download"
+            ]
+        },
+        {
+            "name": "KeyToCart retry failures",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "python": "${workspaceFolder}/.venv/scripts/python",
+            "args": [
+                "download",
+                "--failed"
+            ]
+        },
+        {
+            "name": "KeyToCart refresh one",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "python": "${workspaceFolder}/.venv/scripts/python",
+            "args": [
+                "download",
+                "--nf",
+                "${input:nf}"
+            ]
+        }
+    ],
+    "inputs": [
+        {
+            "id": "nf",
+            "type": "promptString",
+            "description": "NF ID or 44-digit key"
         }
     ]
 }

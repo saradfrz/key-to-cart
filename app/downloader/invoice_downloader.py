@@ -1,141 +1,111 @@
-import os
-import time
-import undetected_chromedriver as uc
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.common.by import By
-
 import logging
+from app.parser.invoice_parser import validate_key
+import os
+import shutil
+import subprocess
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+log = logging.getLogger(__name__)
 
 
 class InvoiceDownloader:
     def __init__(self, config):
-        self.config = config
-        self.logger = logging.getLogger(self.__class__.__name__)
-        self.download_folder = os.path.abspath(self.config.invoice_downloader.download_folder)
-        self.login_url = self.config.invoice_downloader.sefaz_login_url
-        self.nfce_url_template = self.config.invoice_downloader.nfce_url_template
-        self.wait_timeout = self.config.invoice_downloader.wait_timeout
-        self.driver = None
-        self.failed_nfce = None
+        self.options = config.invoice_downloader
+        self.stack = ExitStack()
 
-        self.setup_browser(headless=False, user_data_dir=self.config.invoice_downloader.user_data_dir)
+    def __enter__(self):
+        from playwright.sync_api import sync_playwright
 
-    def setup_browser(self, headless: bool = False, user_data_dir: str = None):
-        options = uc.ChromeOptions()
-        options.add_argument('--disable-blink-features=AutomationControlled')
-        if headless:
-            options.add_argument("--headless=new")  # safer headless option for newer Chrome
-        #if user_data_dir:
-        #    options.add_argument(f"--user-data-dir={str(user_data_dir)}")
-        self.driver = uc.Chrome(version_main=self.config.chrome_version, options=options)
-        self.driver.set_page_load_timeout(180)
-        self.logger.info(f"Undetected Chrome started with download folder: {self.download_folder}")
-        
-
-    def find_next_button(self):
-        driver = self.driver
+        chrome = getattr(self.options, "chrome_path", None) or shutil.which("chrome")
+        if not chrome:
+            chrome = next((p for root in ("PROGRAMFILES", "LOCALAPPDATA", "PROGRAMFILES(X86)")
+                           if root in os.environ
+                           if (p := Path(os.environ[root]) / "Google/Chrome/Application/chrome.exe").is_file()), None)
+        if not chrome:
+            raise RuntimeError("Set invoice_downloader.chrome_path to the Chrome executable")
         try:
-            driver.switch_to.default_content()
-            iframes = driver.find_elements(By.TAG_NAME, "iframe")
-            if len(iframes) == 0:
-                return None
+            pw = self.stack.enter_context(sync_playwright())
+            profile = self.stack.enter_context(TemporaryDirectory(ignore_cleanup_errors=True))
+            args = [chrome, "--remote-debugging-port=0", f"--user-data-dir={profile}",
+                    "--no-first-run", "--no-default-browser-check"]
+            if getattr(self.options, "headless", False):
+                args.append("--headless=new")
+            proc = subprocess.Popen(args + ["about:blank"], stderr=subprocess.DEVNULL)
+            self.stack.callback(self.stop, proc)
+            port_file = Path(profile) / "DevToolsActivePort"
+            deadline = time.monotonic() + 20
+            while not port_file.exists() or len(port_file.read_text().splitlines()) < 2:
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Chrome debugging port unavailable")
+                time.sleep(0.1)
+            port, path = port_file.read_text().splitlines()[:2]
+            browser = pw.chromium.connect_over_cdp(f"ws://127.0.0.1:{port}{path}")
+            self.stack.callback(browser.close)
+            self.context = browser.contexts[0]
+            self.stack.callback(browser.new_browser_cdp_session().send, "Browser.close")
+            return self
+        except BaseException:
+            self.stack.close()
+            raise
 
-            frame_element = WebDriverWait(driver, 10).until(
-                EC.presence_of_element_located((By.TAG_NAME, 'iframe'))
-            )
-            driver.switch_to.frame(frame_element)
-
-            time.sleep(5) # Wait for the iframe content to load
-            next_button = WebDriverWait(driver, 20).until(
-                EC.presence_of_element_located((By.XPATH, "//input[@type='submit' and @value='Avançar']"))
-            )
-            next_button.click()
-            
-            time.sleep(3)  # Wait for the page to load after clicking
-            self.driver = driver
-        except Exception as e:
-            self.logger.error(f"Failed to find or click 'Avançar' button: {e}")
-            raise Exception(f"Failed to find or click 'Avançar' button: {e}")
-
-
-    def access_nfce_html(self, key):
-        driver = self.driver
-        driver.get(f"{self.nfce_url_template}{key}")  # Must load the domain first
-        time.sleep(7)
-
-        if "Acesso Negado" in driver.page_source:
-            self.logger.error(f"Acesso Negado")
-
-        self.find_next_button()
-
-
-    def create_unique_key(self, nfce, id):
-        access_key = nfce.replace(" ", "")
-        return f"{id}_{access_key}"
-
-    def get_html(self, unique_key):
-        driver = self.driver
-        time.sleep(3)  # Ensure the page is fully loaded
-
-        # Dismiss any alert before interacting with the page
-        alert_text = self._dismiss_alert_if_present()
-        if alert_text:
-            self.logger.info(f"Skipping key {unique_key} due to alert: {alert_text}")
-            return None  # signal to caller that this key failed
-
-        return driver.page_source
-    
-    def _dismiss_alert_if_present(self):
+    @staticmethod
+    def stop(proc):
         try:
-            alert = self.driver.switch_to.alert
-            alert_text = alert.text
-            self.logger.info(f"Dismissed alert: {alert_text}")
-            alert.accept()  # clicks OK
-            return alert_text
-        except Exception as e:
-            return None
-        
-    def  quit(self):
-        if self.driver:
-            self.driver.quit()
-            self.logger.info("Browser closed.")
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
 
-    def run(self, nfce, nfce_id):
-        
-        for x in range(5):  # Retry up to 5 times
-            success = False
+    def __exit__(self, *args):
+        self.stack.close()
+
+    def fetch(self, key):
+        page = self.context.new_page()
+        alerts = []
+
+        def dismiss(dialog):
+            alerts.append(dialog.message)
+            dialog.dismiss()
+
+        page.on("dialog", dismiss)
+        try:
+            deadline = time.monotonic() + self.options.wait_timeout
+            page.goto(self.options.nfce_url_template + key, wait_until="domcontentloaded",
+                      timeout=self.options.wait_timeout * 1000)
+            clicked = False
+            while time.monotonic() < deadline:
+                if alerts:
+                    raise ValueError("Portal alert: " + alerts[0])
+                for frame in page.frames:
+                    if frame.is_detached():
+                        continue
+                    if frame.get_by_text("Acesso Negado", exact=False).first.is_visible():
+                        raise ValueError("Acesso Negado")
+                    if frame.locator('tr[id^="Item + "] td').count() >= 6:
+                        frame.wait_for_load_state("load", timeout=5000)
+                        validate_key(frame.locator("body").inner_text(timeout=5000), key)
+                        return frame.content()
+                    button = frame.locator('input[type=submit][value="Avançar"]').first
+                    if not clicked and button.is_visible():
+                        button.click(timeout=5000)
+                        clicked = True
+                        break
+                page.wait_for_timeout(300)
+            raise TimeoutError("No receipt items found before timeout")
+        finally:
+            page.close()
+
+    def run(self, key):
+        for attempt in range(1, 6):
             try:
-                if x < 2:
-                    time.sleep(5)
-                    self.access_nfce_html(nfce)
-                if x >= 2:
-                    time.sleep(x*3)
-                    self.find_next_button()
-                    time.sleep(x*3)
-                nfce_html = self.get_html(f"{nfce_id}_{nfce}")
-
-                if not nfce_html:
-                    print(f"Skipping key {nfce_id}_{nfce} due to alert or failed page load.")
-                    self.failed_nfce = [nfce_id, nfce]
-                    return False
-
-                if "case '12': return {'uf':'AC', 'ext':'do Acre' };" in  nfce_html:
-                    success = True
-                    file_path = os.path.join(self.config.dir.output_html, f"{nfce_id}_{nfce}.html")
-                    with open(file_path, 'w', encoding='utf-8') as f:
-                        f.write(nfce_html)
-                    print(f"Downloaded nfce HTML for key {nfce_id}_{nfce} to {file_path}")            
-                    time.sleep(2)   
-                    return True  # Successfully downloaded and saved the HTML
-
-                if x == 4 and not success:
-                    self.logger.error(f"Failed to download valid HTML for {nfce} after 5 attempts.")
-                    return False  # Failed after 5 attempts
-            except Exception as e:
-                self.logger.error(f"Error downloading HTML for {nfce} on attempt {x+1}: {e}")                    
-            time.sleep(5)
-        
-            
-
+                return self.fetch(key)
+            except ValueError:
+                raise
+            except Exception as exc:
+                if attempt == 5:
+                    raise
+                log.warning("NF ending %s attempt %s failed: %s", key[-6:], attempt, exc)
+                time.sleep(attempt)

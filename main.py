@@ -1,33 +1,31 @@
+import argparse
 from app.utils.config import load_config
 from app.utils.logger import setup_logger
 from app.pipeline.invoice_pipeline import InvoicePipeline
-import undetected_chromedriver as uc
 
-import os
-import shutil
 
+def main():
+    parser = argparse.ArgumentParser(description="KeyToCart")
+    commands = parser.add_subparsers(dest="command", required=True)
+    download = commands.add_parser("download", help="Download missing receipts")
+    group = download.add_mutually_exclusive_group()
+    group.add_argument("--nf", action="append", help="Refresh an ID or 44-digit key (repeatable)")
+    group.add_argument("--failed", action="store_true", help="Retry failed downloads")
+    group.add_argument("--all", action="store_true", help="Refresh all input receipts")
+    commands.add_parser("process", help="Convert saved HTML to CSV offline")
+    args = parser.parse_args()
+    config = load_config("config.json")
+    log = setup_logger(config.dir.logs)
+    log.info("Starting %s for %s", args.command, config.year)
+    try:
+        pipeline = InvoicePipeline(config)
+        if args.command == "process":
+            return pipeline.process()
+        return pipeline.download(args.nf, args.failed, args.all)
+    except Exception:
+        log.exception("%s aborted", args.command)
+        return 1
 
 
 if __name__ == "__main__":
-    # Setup the environment and directories
-    config = load_config("config.json")
-    dirs = [config.dir.output_html, config.dir.logs]
-    for directory in dirs:
-        if os.path.exists(directory):
-            shutil.rmtree(directory)
-        os.makedirs(directory, exist_ok=True)
-
-    logger = setup_logger()
-    logger.info("Application started.")
-
-    try:
-        pipeline = InvoicePipeline(config)
-        pipeline.run()
-
-        logger.info("Scrapping finished successfully.")
-        # Cleanup: OSError: [WinError 6] The handle is invalid
-        uc.Chrome.__del__ = lambda self: None
-
-    except Exception:
-        logger.exception("Unhandled exception occurred.")
-        raise
+    raise SystemExit(main())

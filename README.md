@@ -11,83 +11,35 @@ Purchase history becomes more useful when individual receipts can be analyzed to
 
 Its coverage depends on the keys available in the supplied NFG export and the receipts successfully retrieved and parsed. It does not discover receipts by querying a CPF directly.
 
-## Data workflow
+## Setup and commands
 
-| Stage | Source or component | Responsibility |
-| --- | --- | --- |
-| Obtain keys | Nota Fiscal Gaúcha, manual step | Download the invoice history associated with your CPF. |
-| Read input | `InvoiceSource` | Select a file for the configured year, read keys from its seventh column, and save a copy of the history. |
-| Retrieve receipts | `InvoiceDownloader` | Open SEFAZ-RS receipt pages in Chrome and save their HTML, with up to five attempts per key. Some failures return early. |
-| Parse details | `InvoiceParser` | Extract merchant information, invoice metadata, and product rows using BeautifulSoup. |
-| Export data | `InvoicePipeline` and `FileManager` | Combine item rows and write CSV outputs. |
-
-**NFG provides the list of keys; SEFAZ-RS provides the receipt details.** Retrieval is sequential and uses browser navigation, page waits, and iframe interaction.
-
-## Architecture
-
-| Path | Responsibility |
-| --- | --- |
-| `main.py` | Load configuration, recreate the HTML and log directories, initialize logging, and start the pipeline. |
-| `config.json` | Configure the year, directories, receipt URL, and HTML selectors. |
-| `app/source/invoice_source.py` | Read the invoice history and extract access keys. |
-| `app/downloader/invoice_downloader.py` | Manage browser navigation, retries, alerts, and HTML capture. |
-| `app/parser/invoice_parser.py` | Extract receipt metadata and line items from HTML tables. |
-| `app/pipeline/invoice_pipeline.py` | Coordinate ingestion, parsing, and CSV export. |
-| `app/utils/` | Provide configuration, file, directory, logging, and text utilities. |
-| `models/` | Additional model files; the active pipeline uses dictionaries and lists. |
-| `input/` | Manually downloaded invoice history files. |
-| `output/` | Generated CSV files and receipt HTML. |
-| `logs/` | Local execution logs. |
-
-The active workflow uses Python, Selenium, `undetected-chromedriver`, BeautifulSoup, and standard-library CSV and JSON utilities. Export is handled by the pipeline and file utility rather than a separate exporter component.
-
-## Setup
-
-### 1. Prepare the environment
-
-From the repository root, create a virtual environment. On Windows PowerShell:
+Run from the project root in PowerShell with Python 3.12 and Google Chrome installed.
 
 ```powershell
-python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install wheel setuptools beautifulsoup4 selenium undetected-chromedriver
+python -m pip install -r requirements.txt
+python main.py download
+python main.py download --nf 001
+python main.py download --failed
+python main.py download --all
+python main.py process
 ```
 
-Google Chrome must be installed.
+Place the NFG export in input/ with the configured year in the filename and keys in column seven.
+Download skips existing files. Use --all to refresh every input key or --nf to refresh one
+existing ID or a 44-digit key, including a new key. Repeat --nf for several receipts.
+IDs come from saved filenames and the failure report. New IDs follow the largest existing ID.
+Run one command at a time. Use a separate output_html directory for each year.
+Chrome runs under a temporary profile connected through a local Playwright CDP WebSocket.
+Set invoice_downloader.chrome_path in config.json if Chrome is installed elsewhere.
 
-### 2. Prepare the input
-Download your invoice history from Nota Fiscal Gaúcha and place it in `input/`, using a filename containing the target year, such as `nfg_2026.csv`.
-The source reader currently expects:
-
-- UTF-8, comma-delimited CSV with a header row.
-- Invoice access keys in the **seventh column** (`row[6]`).
-- One matching input file per year. If several filenames contain the configured year, it selects the first match without a guaranteed ordering.
-
-Check the downloaded file's encoding, delimiter, and column layout before running. Preserve keys as text to avoid spreadsheet conversion or precision loss.
-
-### 3. Configure the run
-
-Edit the existing `config.json`:
-
-| Setting | Current role |
-| --- | --- |
-| `year` | Selects the input filename and prefixes the main output filenames. |
-| `dir.input` | Directory containing invoice history CSVs. |
-| `dir.output` | Destination for CSV exports. |
-| `dir.output_html` | Destination for downloaded receipt HTML. |
-| `dir.logs` | Directory recreated at startup; the logger itself uses the literal path `logs/`. |
-| `invoice_downloader.nfce_url_template` | SEFAZ-RS receipt URL prefix, to which each access key is appended. |
-| `invoice_parser.store_name__class` | HTML class used to locate merchant and receipt metadata. |
-| `invoice_parser.cnpj_store_state_code__class` | HTML class used to locate merchant registration details. |
-
-### 4. Execute
-Run from the repository root:
-
-```powershell
-python main.py
-```
-
-**Each run deletes and recreates the configured HTML and log directories.** Existing CSV outputs with the same filenames are overwritten. Preserve any previous results you need before execution.
+Process reads all saved ID_KEY.html receipts offline and writes output/YEAR_purchase_data_items.csv.
+A failed refresh preserves the previous file, so processing still includes that saved version.
+Both stages maintain output/YEAR_failed_nfces.csv with nfce_id, nfce, stage and reason.
+Use --failed for download failures. Rerun process after correcting parsing failures.
+Both reports use semicolons. Import keys as text to preserve all 44 digits.
+Logs append to info.log and error.log in dir.logs and rotate at 5 MB with three backups.
+A nonzero exit indicates a failure in the current run.
 
 ### Intended item-level schema
 
@@ -108,14 +60,3 @@ Each row represents one receipt line item, with invoice and merchant attributes 
 | `vl_unit` | Unit price. |
 | `vl_total` | Line-item total. |
 
-## Outputs
-Paths below assume the default `output` directory.
-
-| Artifact | Contents |
-| --- | --- |
-| `output/invoice_history.csv` | Copy of the selected input history, rewritten using the output CSV format. |
-| `output/html/<sequence>_<access_key>.html` | Receipt HTML captured during retrieval. |
-| `output/<year>_purchase_data_items.csv` | Intended item-level dataset; currently affected by the parsing/export blocker. |
-| `output/<year>_failed_nfces.csv` | Intended failure report; failure collection is currently incomplete. |
-
-CSV exports use UTF-8, a semicolon delimiter, and quoting on every field. Dates, quantities, and prices remain source-formatted strings; downstream analysis requires type conversion and validation.
